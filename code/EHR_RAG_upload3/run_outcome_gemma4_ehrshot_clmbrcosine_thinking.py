@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""
+CLMBR-cosine + Gemma4 with enable_thinking=True.
+
+Lets Gemma4 use its native chain-of-thought channel before producing the JSON
+label. We record three scoring sources for analysis:
+  - score_prompt_tail : P(1) at the prompt's last position (pre-generation)
+  - score_label_token : P(1) at the generated label-digit position (post-thinking)
+  - pred_label        : the discrete label parsed from the final JSON
+The primary AUROC/AUPRC score is `score_label_token`, with prompt-tail kept
+as a comparison column.
+
+Output format: label_only (the thinking channel itself carries the reasoning).
+"""
+from __future__ import annotations
+import argparse, csv, json, re, random
+from pathlib import Path
+import numpy as np
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+TASK_LABELS = {
+    "InHospitalMortality": ("no in-hospital death", "in-hospital death"),
+    "LongLengthOfStay": ("not long length of stay", "long length of stay"),
+    "Readmission30d": ("no 30-day readmission", "30-day readmission"),
+    "ICUTransfer": ("no ICU transfer", "ICU transfer"),
+}
+SYSTEM_PROMPT = (
+    "You are an experienced clinical outcome predictor. Return strict JSON only."
+)
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--input-jsonl", type=Path, required=True)
+    p.add_argument("--run-root", type=Path, required=True)
+    p.add_argument("--top-k", type=int, default=5)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--model-path",
+        type=str,
+        default="/path/to/workspace/hf_models/Gemma-4-26B-A4B-it",
+    )
+    p.add_argument("--chunk-size", type=int, default=200)
+    p.add_argument("--max-new-tokens", type=int, default=2048)
+    p.add_argument(
+        "--max-samples", type=int, default=0,
+        help="Max samples per split; 0 = all"
+    )
+    return p.parse_args()
+
+
+def meta(r):
+    return r.get("metadata") or {}
+
+
+def infer_task(rows):
+    keys = list((rows[0].get("labels") or {}).keys())
+    if len(keys) != 1:
+        raise ValueError(keys)
+    return keys[0]
+
+
+def extract_summary(doc, max_chars=1200):
+    return str(doc)[:max_chars]
+
+
+def parse_json_resp(text):
+    """Find the last {...} block and parse a 'label' key out of it."""
+    matches = list(re.finditer(r"\{[^{}]*\}", text, re.S))
+    if not matches:
+        m = re.search(r"\{.*\}", text, re.S)
+        if not m:
+            return None, "parse_failed"
+        try:
+            obj = json.loads(m.group(0))
+            return int(obj.get("label")), "ok"
+        except Exception:
+            return None, "parse_failed"
+    for m in reversed(matches):
+        try:
+            obj = json.loads(m.group(0))
+            if "label" in obj:
+                return int(obj["label"]), "ok"
+        except Exception:
+            continue
+    return None, "parse_failed"
+
+
+def build_user(task, neg, pos, current_summary, nb_txt):
+    return (
+        f"# Task\nClinical Outcome Prediction: {task}\n\n"
+        f"# Label Definition\n0 = {neg}\n1 = {pos}\n\n"
+        f"# Current Patient\n{current_summary}\n\n"
+        f"# Similar Patients from Database\n{nb_txt}\n\n"
+        f"# Response Format\nReturn ONLY valid JSON with one key: label. "
+        f"Use 0 for {neg}. Use 1 for {pos}. "
+        'Example: {"label": 1}'
+    )
+
+
+def find_final_label_token_score(gen_out, gen_ids, tok, tok0, tok1):
+    """Walk generated tokens; return P(1) at the LAST 0/1 digit that follows 'label'.
+    Falls back to 0.5 if not found."""
+    last_score = None
+    for idx in range(len(gen_ids)):
+        decoded = tok.decode([gen_ids[idx]]).strip()
+        if decoded in ("0", "1"):
+            prefix = tok.decode(gen_ids[max(0, idx - 8): idx]).lower()
+            if "label" in prefix:
+                logits_at = gen_out.scores[idx][0]
+                probs = torch.softmax(
+                    logits_at[
+                        torch.tensor([tok0, tok1], device=logits_at.device)
+                    ],
+                    dim=0,
+                )
+                last_score = float(probs[1].cpu())
+    return last_score if last_score is not None else 0.5
+
+
+def select_threshold(y, s):
+    best_t, best_f1 = 0.5, -1
+    for t in np.arange(0.1, 0.91, 0.05):
+        pred = (s >= t).astype(int)
+        tp = ((pred == 1) & (y == 1)).sum()
+        fp = ((pred == 1) & (y == 0)).sum()
+        fn = ((pred == 0) & (y == 1)).sum()
+        p = tp / max(tp + fp, 1)
+        r = tp / max(tp + fn, 1)
+        f = 2 * p * r / (p + r) if p + r > 0 else 0
+        if f > best_f1:
+            best_f1, best_t = f, float(t)
+    return best_t
+
+
+def metrics(y, s, thr):
+    from sklearn.metrics import roc_auc_score, average_precision_score, f1_score
+    pred = (s >= thr).astype(int)
+    auroc = float(roc_auc_score(y, s)) if len(np.unique(y)) > 1 else None
+    auprc = float(average_precision_score(y, s)) if len(np.unique(y)) > 1 else None
+    f1val = float(f1_score(y, pred, zero_division=0))
+    return auroc, auprc, f1val
+
+
+def main():
+    args = parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    args.run_root.mkdir(parents=True, exist_ok=True)
+    pred_dir = args.run_root / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = args.run_root / "progress.json"
+
+    rows = [json.loads(line) for line in args.input_jsonl.open() if line.strip()]
+    task = infer_task(rows)
+    neg, pos = TASK_LABELS[task]
+
+    train = [r for r in rows if meta(r).get("split") == "train"]
+    val   = [r for r in rows if meta(r).get("split") == "val"]
+    test  = [r for r in rows if meta(r).get("split") == "test"]
+    if args.max_samples > 0:
+        val  = val[: args.max_samples]
+        test = test[: args.max_samples]
+
+    train_emb = np.asarray(
+        [r["history_clmbr_embedding"] for r in train], dtype=np.float32
+    )
+    train_emb = train_emb / np.maximum(
+        np.linalg.norm(train_emb, axis=1, keepdims=True), 1e-8
+    )
+
+    def topk(qe):
+        q = qe / max(np.linalg.norm(qe), 1e-8)
+        sims = train_emb @ q
+        idx = np.argpartition(-sims, args.top_k)[: args.top_k]
+        idx = idx[np.argsort(-sims[idx])]
+        return [train[int(j)] for j in idx.tolist()], sims[idx].tolist()
+
+    tok = AutoTokenizer.from_pretrained(
+        args.model_path, trust_remote_code=True, local_files_only=True
+    )
+    tok.pad_token_id = tok.pad_token_id or tok.eos_token_id
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_path,
+        trust_remote_code=True,
+        local_files_only=True,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
+    )
+    model.eval()
+    tok0 = tok.encode("0", add_special_tokens=False)[0]
+    tok1 = tok.encode("1", add_special_tokens=False)[0]
+
+    mode_tag = "thinking"
+
+    def score_split(split_name, target_rows):
+        for start in range(0, len(target_rows), args.chunk_size):
+            end = min(start + args.chunk_size, len(target_rows))
+            cp = (
+                pred_dir
+                / f"{task}_{split_name}_{mode_tag}_{start:06d}_{end - 1:06d}.json"
+            )
+            if cp.exists():
+                continue
+            out = []
+            for i in range(start, end):
+                r = target_rows[i]
+                nb_rows, nb_scores = topk(
+                    np.asarray(r["history_clmbr_embedding"], dtype=np.float32)
+                )
+                nb_parts = []
+                for j, (n, s) in enumerate(zip(nb_rows, nb_scores)):
+                    n_label = list(n.get("labels", {}).values())[0]
+                    n_outcome = pos if n_label == 1 else neg
+                    nb_parts.append(
+                        f"Patient {j+1} (similarity: {s:.3f}):\n"
+                        f"{extract_summary(n.get('history_document',''), 800)}\n"
+                        f"Outcome: {n_outcome} ({n_label})"
+                    )
+                nb_txt = "\n\n".join(nb_parts)
+
+                user = build_user(
+                    task, neg, pos,
+                    extract_summary(r.get("history_document", ""), 1200),
+                    nb_txt,
+                )
+                messages = [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user},
+                ]
+                pt = tok.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=True,        # ← KEY: enable Gemma4 CoT
+                )
+                enc = tok(pt, return_tensors="pt", truncation=True, max_length=8192)
+                enc = {k: v.to(model.device) for k, v in enc.items()}
+
+                with torch.inference_mode():
+                    outm = model(**enc)
+                    gen_out = model.generate(
+                        **enc,
+                        max_new_tokens=args.max_new_tokens,
+                        do_sample=False,
+                        return_dict_in_generate=True,
+                        output_scores=True,
+                    )
+                # prompt-tail logit (pre-generation)
+                logits_p = outm.logits[0, -1, :]
+                probs_p = torch.softmax(
+                    logits_p[
+                        torch.tensor([tok0, tok1], device=logits_p.device)
+                    ],
+                    dim=0,
+                )
+                score_prompt_tail = float(probs_p[1].cpu())
+
+                gen_ids = gen_out.sequences[0][enc["input_ids"].shape[1] :]
+                text_with_special = tok.decode(gen_ids, skip_special_tokens=False)
+                text_clean = tok.decode(gen_ids, skip_special_tokens=True)
+
+                # Try to split thinking vs final response
+                thinking_txt = ""
+                final_txt = text_clean
+                m_split = re.search(
+                    r"<\|channel\|?>thought(.*?)<channel\|?>", text_with_special, re.S
+                )
+                if m_split:
+                    thinking_txt = m_split.group(1).strip()
+                    final_txt = text_with_special[m_split.end():]
+                else:
+                    # fallback: split on first ```json
+                    if "```json" in text_clean:
+                        idx = text_clean.find("```json")
+                        thinking_txt = text_clean[:idx].strip()
+                        final_txt = text_clean[idx:]
+
+                pred, status = parse_json_resp(final_txt)
+
+                # post-thinking label-token logit
+                score_label_token = find_final_label_token_score(
+                    gen_out, gen_ids, tok, tok0, tok1
+                )
+
+                gold = list(r.get("labels", {}).values())[0]
+                out.append(
+                    {
+                        "index": i,
+                        "gold": int(gold),
+                        "score": score_label_token,
+                        "score_prompt_tail": score_prompt_tail,
+                        "score_label_token": score_label_token,
+                        "pred_label": pred,
+                        "n_gen_tokens": int(len(gen_ids)),
+                        "thinking": thinking_txt,
+                        "final_response": str(final_txt)[:2000],
+                        "raw_response_with_special": text_with_special[:4000],
+                        "status": status,
+                    }
+                )
+            cp.write_text(json.dumps(out, ensure_ascii=False))
+            progress_path.write_text(
+                json.dumps(
+                    {
+                        "task": task,
+                        "mode": mode_tag,
+                        "split_completed": split_name,
+                        "last_chunk": cp.name,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+
+    score_split("val", val)
+    score_split("test", test)
+
+    val_items, test_items = [], []
+    for cp in sorted(pred_dir.glob(f"{task}_val_{mode_tag}_*.json")):
+        val_items.extend(json.loads(cp.read_text()))
+    for cp in sorted(pred_dir.glob(f"{task}_test_{mode_tag}_*.json")):
+        test_items.extend(json.loads(cp.read_text()))
+    val_items.sort(key=lambda x: x["index"])
+    test_items.sort(key=lambda x: x["index"])
+
+    yv = np.array([x["gold"] for x in val_items])
+    yt = np.array([x["gold"] for x in test_items])
+
+    rows_out = []
+    arm_base = "clmbrcosine_gemma4_thinking"
+
+    # Score 1: post-thinking label-token logit (primary)
+    sv = np.array([x["score_label_token"] for x in val_items])
+    st = np.array([x["score_label_token"] for x in test_items])
+    thr = select_threshold(yv, sv)
+    auc, ap, f1v = metrics(yt, st, thr)
+    rows_out.append([task, arm_base + "_label_token_logit", auc, ap, f1v])
+
+    # Score 2: prompt-tail logit (for comparison)
+    sv2 = np.array([x["score_prompt_tail"] for x in val_items])
+    st2 = np.array([x["score_prompt_tail"] for x in test_items])
+    thr2 = select_threshold(yv, sv2)
+    auc2, ap2, f1v2 = metrics(yt, st2, thr2)
+    rows_out.append([task, arm_base + "_prompt_tail", auc2, ap2, f1v2])
+
+    # Score 3: pred_label (hard) with parse-fail fallback to prompt_tail
+    sv3 = np.array(
+        [
+            float(x["pred_label"]) if x["pred_label"] is not None
+            else x["score_prompt_tail"]
+            for x in val_items
+        ]
+    )
+    st3 = np.array(
+        [
+            float(x["pred_label"]) if x["pred_label"] is not None
+            else x["score_prompt_tail"]
+            for x in test_items
+        ]
+    )
+    thr3 = select_threshold(yv, sv3)
+    auc3, ap3, f1v3 = metrics(yt, st3, thr3)
+    rows_out.append([task, arm_base + "_pred_label", auc3, ap3, f1v3])
+
+    resdir = args.run_root / "results"
+    resdir.mkdir(parents=True, exist_ok=True)
+    csv_path = resdir / f"comparison_{arm_base}.csv"
+    with csv_path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["task", "arm", "auroc", "auprc", "f1"])
+        w.writerows(rows_out)
+
+    n_ok = sum(1 for x in test_items if x["status"] == "ok")
+    n_pf = sum(1 for x in test_items if x["status"] == "parse_failed")
+    avg_gen_tokens = float(np.mean([x["n_gen_tokens"] for x in test_items]))
+    summary = {
+        "task": task,
+        "mode": mode_tag,
+        "val_n": len(val_items),
+        "test_n": len(test_items),
+        "test_ok": n_ok,
+        "test_parse_failed": n_pf,
+        "avg_test_gen_tokens": avg_gen_tokens,
+        "results": rows_out,
+    }
+    (resdir / "summary_thinking.json").write_text(
+        json.dumps(summary, indent=2) + "\n"
+    )
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
